@@ -4,15 +4,23 @@ import app.aaps.plugins.source.notificationreader.GlucoseDeduplicator.Companion.
 import app.aaps.plugins.source.notificationreader.GlucoseDeduplicator.Companion.snapGapToKnownIntervalMs
 import org.json.JSONArray
 import org.json.JSONObject
+import kotlin.math.max
 
 /**
  * Per-package deduplication for glucose readings extracted from CGM notifications.
  *
  * The same CGM notification is often re-posted multiple times during a single sensor cycle,
- * producing duplicate readings. This class enforces a per-package interval window: any reading
- * arriving within that window is rejected as a duplicate, regardless of value. Short-gap
- * value changes (e.g. Dexcom posting the old value and the new 5-min reading within seconds
- * during a transition) are notification noise, not evidence of a shorter sensor cadence.
+ * producing duplicate readings. Dexcom G7 2.15.0 reposts the value it shows every 30 seconds,
+ * through the whole cycle, and its notification carries no reading time. So the value tells a
+ * new reading from a repost:
+ *  - A changed value is a new reading, stored at once, at the time it shows up. A change within
+ *    a fifth of the interval after the last stored reading is notification noise (e.g. Dexcom
+ *    posting the old value and the new 5-min reading within seconds during a transition), not
+ *    evidence of a shorter sensor cadence.
+ *  - An unchanged value is a new reading only once the next reading is due, plus a fifth of the
+ *    interval for the app to show a new value. It is stored at the time it was due: the latest
+ *    reading due, counted in whole intervals from the last stored reading, so stable stretches
+ *    keep the phase of the sensor and a gap without notifications is not filled.
  *
  * Adaptation:
  *  - **Snap up** (longer interval) — requires [SNAP_UP_CONSECUTIVE] consecutive gaps that snap to the
@@ -42,29 +50,41 @@ class GlucoseDeduplicator(
         var lastAcceptedTimestamp: Long,
         var intervalMs: Long,
         var pendingLongerIntervalMs: Long,
-        var consecutiveLongGapCount: Int
+        var consecutiveLongGapCount: Int,
+        var lastValueMgdl: Int? = null,
+        var lastReadingTimestamp: Long = lastAcceptedTimestamp
     )
 
     private val states: MutableMap<String, State> = loadStates()
 
     /**
-     * Returns true if the reading should be accepted (and persists state). Returns false for
-     * a detected duplicate. Caller must only invoke this after parsing a valid glucose value.
+     * The time to store a new reading at, or null for a detected duplicate (and persists state).
+     * Caller must only invoke this after parsing a valid glucose value.
      */
     @Synchronized
-    fun process(packageName: String, now: Long): Boolean {
+    fun process(packageName: String, now: Long, valueMgdl: Int): Long? {
         val state = states[packageName]
         if (state == null) {
             val seed = packageConfig.intervalForPackage(packageName, defaultIntervalMs)
-            states[packageName] = State(now, seed, 0L, 0)
+            states[packageName] = State(now, seed, 0L, 0, valueMgdl)
             persist()
-            return true
+            return now
         }
 
-        val gap = now - state.lastAcceptedTimestamp
-        val threshold = state.intervalMs - state.intervalMs / 5
+        val margin = state.intervalMs / 5
+        // The app reposts the value it shows. The same value is a new reading only once the next one is due.
+        if (valueMgdl == state.lastValueMgdl && now < state.lastReadingTimestamp + state.intervalMs + margin) return null
 
-        if (gap < threshold) return false
+        val gap = now - state.lastAcceptedTimestamp
+        // A new and the old value posted within seconds of each other at a reading.
+        if (gap < margin) return null
+        // A new value is read when it shows up, an unchanged one when its reading was due: the latest
+        // reading due, so a gap without notifications is not filled with the same value.
+        val readingTimestamp =
+            if (valueMgdl == state.lastValueMgdl) {
+                val readingsDue = max(1L, (now - margin - state.lastReadingTimestamp) / state.intervalMs)
+                state.lastReadingTimestamp + readingsDue * state.intervalMs
+            } else now
 
         val snapped = snapGapToKnownIntervalMs(gap)
         when {
@@ -89,8 +109,10 @@ class GlucoseDeduplicator(
         }
 
         state.lastAcceptedTimestamp = now
+        state.lastValueMgdl = valueMgdl
+        state.lastReadingTimestamp = readingTimestamp
         persist()
-        return true
+        return readingTimestamp
     }
 
     /** Currently-effective interval for a package (for diagnostics/tests). */
@@ -108,6 +130,8 @@ class GlucoseDeduplicator(
                     .put("i", s.intervalMs)
                     .put("pi", s.pendingLongerIntervalMs)
                     .put("c", s.consecutiveLongGapCount)
+                    .put("r", s.lastReadingTimestamp)
+                    .apply { s.lastValueMgdl?.let { put("v", it) } }
             )
         }
         store.save(root.toString())
@@ -121,11 +145,14 @@ class GlucoseDeduplicator(
             val map = mutableMapOf<String, State>()
             for (i in 0 until arr.length()) {
                 val o = arr.getJSONObject(i)
+                val lastAccepted = o.getLong("t")
                 map[o.getString("p")] = State(
-                    lastAcceptedTimestamp = o.getLong("t"),
+                    lastAcceptedTimestamp = lastAccepted,
                     intervalMs = o.getLong("i"),
                     pendingLongerIntervalMs = o.optLong("pi", 0L),
-                    consecutiveLongGapCount = o.optInt("c", 0)
+                    consecutiveLongGapCount = o.optInt("c", 0),
+                    lastValueMgdl = if (o.has("v")) o.getInt("v") else null,
+                    lastReadingTimestamp = o.optLong("r", lastAccepted)
                 )
             }
             map

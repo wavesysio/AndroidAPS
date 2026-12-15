@@ -91,8 +91,8 @@ class NotificationCollectorService : NotificationListenerService() {
 
         aapsLogger.debug(LTag.BGSOURCE, "Glucose: ${result.glucoseMgdl} mg/dL from $packageName (${result.sourceSensor})")
 
-        val now = System.currentTimeMillis()
-        if (deduplicator?.process(packageName, now) != true) {
+        val timestamp = deduplicator?.process(packageName, System.currentTimeMillis(), result.glucoseMgdl)
+        if (timestamp == null) {
             aapsLogger.debug(LTag.BGSOURCE, "Skipping duplicate notification from $packageName")
             return
         }
@@ -101,11 +101,11 @@ class NotificationCollectorService : NotificationListenerService() {
             try {
                 val value = result.glucoseMgdl.toDouble()
                 val gv = GV(
-                    timestamp = now,
+                    timestamp = timestamp,
                     value = value,
                     raw = null,
                     noise = null,
-                    trendArrow = trendArrow(now, value),
+                    trendArrow = trendArrow(timestamp, value),
                     sourceSensor = result.sourceSensor
                 )
                 persistenceLayer.insertCgmSourceData(Sources.NotificationReader, listOf(gv), emptyList(), null)

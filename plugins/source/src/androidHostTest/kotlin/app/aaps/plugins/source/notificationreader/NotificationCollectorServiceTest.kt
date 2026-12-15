@@ -88,7 +88,7 @@ class NotificationCollectorServiceTest {
         whenever(packageConfig.isSupportedPackage(any())).thenReturn(true)
         whenever(plugin.isEnabled()).thenReturn(true)
         whenever(parser.extractGlucose(any(), any(), any())).thenReturn(NotificationParser.GlucoseResult(100, SourceSensor.DEXCOM_UNKNOWN))
-        whenever(deduplicator.process(any(), any())).thenReturn(true)
+        whenever(deduplicator.process(any(), any(), any())).thenAnswer { it.getArgument<Long>(1) }
         runBlocking {
             whenever(persistenceLayer.insertCgmSourceData(anyOrNull(), anyOrNull(), anyOrNull(), anyOrNull()))
                 .thenReturn(PersistenceLayer.TransactionResult())
@@ -140,6 +140,37 @@ class NotificationCollectorServiceTest {
         assertThat(reading.trendArrow).isEqualTo(TrendArrow.NONE)
     }
 
+    @Test
+    fun `the reading is stored at the time the deduplicator gives it`() {
+        acceptReadingOf100()
+        storedReadings()
+        // an unchanged value is stored at the time its reading was due, before the notification came
+        val due = System.currentTimeMillis() - T.mins(1).msecs()
+        whenever(deduplicator.process(any(), any(), any())).thenReturn(due)
+
+        service.onNotificationPosted(sbn("com.foo"))
+
+        assertThat(insertedReading().timestamp).isEqualTo(due)
+    }
+
+    @Test
+    fun `the trend of a reading is taken at the time of the reading`() {
+        acceptReadingOf100()
+        val due = System.currentTimeMillis() - T.mins(1).msecs()
+        whenever(deduplicator.process(any(), any(), any())).thenReturn(due)
+        // 3.5 minutes before the reading: too close to give a slope, though 4.5 minutes before the notification
+        storedReadings(
+            GV(
+                timestamp = due - T.secs(210).msecs(), value = 85.0, raw = null, noise = null,
+                trendArrow = TrendArrow.NONE, sourceSensor = SourceSensor.DEXCOM_UNKNOWN
+            )
+        )
+
+        service.onNotificationPosted(sbn("com.foo"))
+
+        assertThat(insertedReading().trendArrow).isEqualTo(TrendArrow.NONE)
+    }
+
     /** #5648: the arrow was always NONE, so Nightscout and every app that follows it showed no trend. */
     @Test
     fun `a new reading gets the trend of the readings before it`() {
@@ -176,7 +207,7 @@ class NotificationCollectorServiceTest {
         whenever(packageConfig.isSupportedPackage(any())).thenReturn(true)
         whenever(plugin.isEnabled()).thenReturn(true)
         whenever(parser.extractGlucose(any(), any(), any())).thenReturn(NotificationParser.GlucoseResult(100, SourceSensor.DEXCOM_UNKNOWN))
-        whenever(deduplicator.process(any(), any())).thenReturn(false)
+        whenever(deduplicator.process(any(), any(), any())).thenReturn(null)
 
         service.onNotificationPosted(sbn("com.foo"))
 

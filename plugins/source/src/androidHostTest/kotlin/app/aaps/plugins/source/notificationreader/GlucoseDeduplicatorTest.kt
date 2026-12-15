@@ -9,6 +9,7 @@ class GlucoseDeduplicatorTest {
     private val min3 = 3 * 60_000L
     private val min5 = 5 * 60_000L
     private val min15 = 15 * 60_000L
+    private val bg = 100
 
     private class MemStore : GlucoseDeduplicator.StateStore {
 
@@ -32,27 +33,27 @@ class GlucoseDeduplicatorTest {
     @Test
     fun `first reading is always accepted`() {
         val d = GlucoseDeduplicator(configWith("p" to 5), MemStore())
-        assertThat(d.process("p", 0L)).isTrue()
+        assertThat(d.process("p", 0L, bg)).isNotNull()
     }
 
     @Test
     fun `seed from package metadata`() {
         val d = GlucoseDeduplicator(configWith("p" to 1), MemStore())
-        d.process("p", 0L)
+        d.process("p", 0L, bg)
         assertThat(d.currentIntervalMs("p")).isEqualTo(min1)
     }
 
     @Test
     fun `seed default when package has no metadata`() {
         val d = GlucoseDeduplicator(configWith("p" to null), MemStore())
-        d.process("p", 0L)
+        d.process("p", 0L, bg)
         assertThat(d.currentIntervalMs("p")).isEqualTo(min5)
     }
 
     @Test
     fun `unknown package uses default seed`() {
         val d = GlucoseDeduplicator(configWith(), MemStore())
-        assertThat(d.process("unknown", 0L)).isTrue()
+        assertThat(d.process("unknown", 0L, bg)).isNotNull()
         assertThat(d.currentIntervalMs("unknown")).isEqualTo(min5)
     }
 
@@ -61,26 +62,103 @@ class GlucoseDeduplicatorTest {
     @Test
     fun `reading within window is rejected`() {
         val d = GlucoseDeduplicator(configWith("p" to 5), MemStore())
-        d.process("p", 0L)
+        d.process("p", 0L, bg)
         // threshold = 5min - 1min margin = 4min
-        assertThat(d.process("p", 30_000L)).isFalse()
-        assertThat(d.process("p", 3 * min1)).isFalse()
+        assertThat(d.process("p", 30_000L, bg)).isNull()
+        assertThat(d.process("p", 3 * min1, bg)).isNull()
     }
 
     @Test
-    fun `reading at or after window is accepted`() {
+    fun `new value at or after window is accepted`() {
         val d = GlucoseDeduplicator(configWith("p" to 5), MemStore())
-        d.process("p", 0L)
+        d.process("p", 0L, bg)
         // gap exactly 4min → accepted (gap < threshold is false)
-        assertThat(d.process("p", 4 * min1)).isTrue()
+        assertThat(d.process("p", 4 * min1, bg + 1)).isNotNull()
     }
 
     @Test
-    fun `reading well after window accepted (stable BG)`() {
+    fun `unchanged value is accepted once the next reading is due (stable BG)`() {
         val d = GlucoseDeduplicator(configWith("p" to 5), MemStore())
-        d.process("p", 0L)
-        assertThat(d.process("p", min5)).isTrue()
-        assertThat(d.process("p", 2 * min5)).isTrue()
+        d.process("p", 0L, bg)
+        assertThat(d.process("p", min5 + min1, bg)).isNotNull()
+    }
+
+    // ----- the value tells a new reading from a repost -----
+
+    @Test
+    fun `an unchanged value is not stored again before the next reading is due`() {
+        // Dexcom G7 2.15.0 reposts its notification with the current value every 30 seconds,
+        // also four minutes after a reading, while the next reading is still a minute away.
+        val d = GlucoseDeduplicator(configWith("p" to 5), MemStore())
+        d.process("p", 0L, bg)
+        assertThat(d.process("p", 4 * min1, bg)).isNull()
+        assertThat(d.process("p", 4 * min1 + 30_000L, bg)).isNull()
+    }
+
+    @Test
+    fun `a new value is stored as soon as it appears`() {
+        // The unchanged reading due at 5 minutes is only stored with the repost at 6:30, so the new value
+        // of the reading at 10 minutes comes 3.5 minutes later.
+        val d = GlucoseDeduplicator(configWith("p" to 5), MemStore())
+        d.process("p", 0L, bg)
+        d.process("p", min5 + min1 + 30_000L, bg)
+        assertThat(d.process("p", 2 * min5, bg + 3)).isNotNull()
+    }
+
+    @Test
+    fun `a value change within a fifth of the interval is notification noise`() {
+        // At a reading Dexcom can post the new and the old value within seconds of each other.
+        val d = GlucoseDeduplicator(configWith("p" to 5), MemStore())
+        d.process("p", 0L, bg)
+        d.process("p", min5, bg + 3)
+        assertThat(d.process("p", min5 + 2_000L, bg)).isNull()
+    }
+
+    @Test
+    fun `a new value shown just after its reading was due is not hidden by the old one`() {
+        // The app shows the new reading some seconds after the 5-minute mark; until then it reposts the old value.
+        val d = GlucoseDeduplicator(configWith("p" to 5), MemStore())
+        d.process("p", 0L, bg)
+        assertThat(d.process("p", min5, bg)).isNull()
+        assertThat(d.process("p", min5 + 20_000L, bg + 3)).isEqualTo(min5 + 20_000L)
+    }
+
+    @Test
+    fun `an unchanged value is stored at the time its reading was due`() {
+        // The repost that shows the unchanged reading of 5 minutes is taken at 6:30.
+        val d = GlucoseDeduplicator(configWith("p" to 5), MemStore())
+        d.process("p", 0L, bg)
+        assertThat(d.process("p", min5 + min1 + 30_000L, bg)).isEqualTo(min5)
+    }
+
+    @Test
+    fun `dexcom G7 stream stores each reading once, at its time`() {
+        // Dexcom G7 2.15.0 reposts the value it shows every 30 seconds. Its readings come every 5 minutes
+        // at 2:43 into the cycle; three stretches keep the same value over several readings.
+        val values = listOf(100, 100, 100, 104, 104, 110, 110, 110, 110, 108, 108, 100)
+        val readings = values.indices.map { 163_000L + it * min5 }
+        val d = GlucoseDeduplicator(configWith("p" to 5), MemStore())
+        val stored = mutableListOf<Long>()
+        var t = readings.first()
+        while (t < readings.last() + min5) {
+            val shown = values[readings.indexOfLast { it <= t }]
+            d.process("p", t, shown)?.let { stored += it }
+            t += 30_000L
+        }
+        assertThat(stored).hasSize(readings.size)
+        stored.zip(readings).forEach { (time, reading) ->
+            assertThat(time - reading).isIn(0L..30_000L)
+        }
+    }
+
+    @Test
+    fun `after a gap an unchanged value is stored once, at the latest reading due`() {
+        // No notification for 32 minutes (phone out of range), then the app shows the same value again.
+        val d = GlucoseDeduplicator(configWith("p" to 5), MemStore())
+        d.process("p", 0L, bg)
+        assertThat(d.process("p", 32 * min1, bg)).isEqualTo(30 * min1)
+        assertThat(d.process("p", 32 * min1 + 30_000L, bg)).isNull()
+        assertThat(d.process("p", 33 * min1, bg)).isNull()
     }
 
     // ----- Dexcom transition glitch regression (the field bug) -----
@@ -90,9 +168,9 @@ class GlucoseDeduplicatorTest {
         // Dexcom posts the old value and the new 5-min reading within seconds at the boundary.
         // The second notification must be rejected as a duplicate and the interval must not decay.
         val d = GlucoseDeduplicator(configWith("p" to 5), MemStore())
-        d.process("p", 0L)
-        assertThat(d.process("p", 1_000L)).isFalse()   // same-second repost
-        assertThat(d.process("p", min1)).isFalse()     // 1min repost
+        d.process("p", 0L, bg)
+        assertThat(d.process("p", 1_000L, bg)).isNull()   // same-second repost
+        assertThat(d.process("p", min1, bg)).isNull()     // 1min repost
         assertThat(d.currentIntervalMs("p")).isEqualTo(min5)
     }
 
@@ -101,7 +179,7 @@ class GlucoseDeduplicatorTest {
         val d = GlucoseDeduplicator(configWith("p" to 5), MemStore())
         // Hammer with many short-gap readings across many cycles.
         repeat(100) { i ->
-            d.process("p", i * 1_000L)
+            d.process("p", i * 1_000L, bg)
         }
         assertThat(d.currentIntervalMs("p")).isEqualTo(min5)
     }
@@ -118,7 +196,8 @@ class GlucoseDeduplicatorTest {
             val cycleStart = cycle * min5
             for (offset in repostOffsets) {
                 val t = cycleStart + offset
-                if (d.process("p", t)) acceptTimes += t
+                // each cycle brings a new reading
+                if (d.process("p", t, bg + cycle) != null) acceptTimes += t
             }
         }
         assertThat(acceptTimes).hasSize(6)
@@ -132,20 +211,20 @@ class GlucoseDeduplicatorTest {
     @Test
     fun `snap up requires three consecutive long gaps`() {
         val d = GlucoseDeduplicator(configWith("p" to 1), MemStore())
-        d.process("p", 0L)
+        d.process("p", 0L, bg)
         // Gaps of 5min each → all accepted (gap >> threshold). Snap up after 3.
-        d.process("p", min5); assertThat(d.currentIntervalMs("p")).isEqualTo(min1)
-        d.process("p", 2 * min5); assertThat(d.currentIntervalMs("p")).isEqualTo(min1)
-        d.process("p", 3 * min5); assertThat(d.currentIntervalMs("p")).isEqualTo(min5)
+        d.process("p", min5, bg); assertThat(d.currentIntervalMs("p")).isEqualTo(min1)
+        d.process("p", 2 * min5, bg); assertThat(d.currentIntervalMs("p")).isEqualTo(min1)
+        d.process("p", 3 * min5, bg); assertThat(d.currentIntervalMs("p")).isEqualTo(min5)
     }
 
     @Test
     fun `snap up to 15min after three consecutive 15min gaps`() {
         val d = GlucoseDeduplicator(configWith("p" to 1), MemStore())
-        d.process("p", 0L)
-        d.process("p", min15)
-        d.process("p", 2 * min15)
-        d.process("p", 3 * min15)
+        d.process("p", 0L, bg)
+        d.process("p", min15, bg)
+        d.process("p", 2 * min15, bg)
+        d.process("p", 3 * min15, bg)
         assertThat(d.currentIntervalMs("p")).isEqualTo(min15)
     }
 
@@ -153,8 +232,8 @@ class GlucoseDeduplicatorTest {
     fun `single missed reading does not change interval`() {
         // 5min sensor with one 10min gap (missed reading). 10min snaps to 5min interval → no change.
         val d = GlucoseDeduplicator(configWith("p" to 5), MemStore())
-        d.process("p", 0L)
-        d.process("p", 10 * min1)
+        d.process("p", 0L, bg)
+        d.process("p", 10 * min1, bg)
         assertThat(d.currentIntervalMs("p")).isEqualTo(min5)
     }
 
@@ -163,16 +242,16 @@ class GlucoseDeduplicatorTest {
         // Counting up from 1min toward 5min; an interrupting gap that snaps to the current
         // interval resets the counter.
         val d = GlucoseDeduplicator(configWith("p" to 1), MemStore())
-        d.process("p", 0L)
-        d.process("p", min5)              // count=1 toward 5
-        d.process("p", 2 * min5)          // count=2 toward 5
-        d.process("p", 2 * min5 + min1)   // gap=1min snaps to 1 (same as current) → reset
-        d.process("p", 2 * min5 + 2 * min1) // gap=1min → still reset
+        d.process("p", 0L, bg)
+        d.process("p", min5, bg)              // count=1 toward 5
+        d.process("p", 2 * min5, bg)          // count=2 toward 5
+        d.process("p", 2 * min5 + min1, bg)   // gap=1min snaps to 1 (same as current) → reset
+        d.process("p", 2 * min5 + 2 * min1, bg) // gap=1min → still reset
         // Now restart count toward 5.
-        d.process("p", 2 * min5 + 2 * min1 + min5)   // count=1
-        d.process("p", 2 * min5 + 2 * min1 + 2 * min5) // count=2
+        d.process("p", 2 * min5 + 2 * min1 + min5, bg)   // count=1
+        d.process("p", 2 * min5 + 2 * min1 + 2 * min5, bg) // count=2
         assertThat(d.currentIntervalMs("p")).isEqualTo(min1)
-        d.process("p", 2 * min5 + 2 * min1 + 3 * min5) // count=3 → snap
+        d.process("p", 2 * min5 + 2 * min1 + 3 * min5, bg) // count=3 → snap
         assertThat(d.currentIntervalMs("p")).isEqualTo(min5)
     }
 
@@ -181,13 +260,13 @@ class GlucoseDeduplicatorTest {
         // Counting toward 5min, then a 15min gap → counter restarts for 15.
         val d = GlucoseDeduplicator(configWith("p" to 1), MemStore())
         var t = 0L
-        d.process("p", t)
-        t += min5; d.process("p", t)   // count=1 for 5
-        t += min5; d.process("p", t)   // count=2 for 5
-        t += min15; d.process("p", t)  // count restarts → count=1 for 15
+        d.process("p", t, bg)
+        t += min5; d.process("p", t, bg)   // count=1 for 5
+        t += min5; d.process("p", t, bg)   // count=2 for 5
+        t += min15; d.process("p", t, bg)  // count restarts → count=1 for 15
         assertThat(d.currentIntervalMs("p")).isEqualTo(min1)
-        t += min15; d.process("p", t)  // count=2 for 15
-        t += min15; d.process("p", t)  // count=3 for 15 → snap
+        t += min15; d.process("p", t, bg)  // count=2 for 15
+        t += min15; d.process("p", t, bg)  // count=3 for 15 → snap
         assertThat(d.currentIntervalMs("p")).isEqualTo(min15)
     }
 
@@ -196,12 +275,12 @@ class GlucoseDeduplicatorTest {
     @Test
     fun `two packages have independent state`() {
         val d = GlucoseDeduplicator(configWith("a" to 5, "b" to 1), MemStore())
-        d.process("a", 0L)
-        d.process("b", 0L)
+        d.process("a", 0L, bg)
+        d.process("b", 0L, bg)
         // a is on 5min: reading at 1min rejected.
-        assertThat(d.process("a", min1)).isFalse()
-        // b is on 1min: reading at 1min accepted (1min gap, threshold ~48s).
-        assertThat(d.process("b", min1)).isTrue()
+        assertThat(d.process("a", min1, bg)).isNull()
+        // b is on 1min: new reading at 1min accepted (1min gap, threshold ~48s).
+        assertThat(d.process("b", min1, bg + 1)).isNotNull()
     }
 
     // ----- persistence -----
@@ -211,14 +290,35 @@ class GlucoseDeduplicatorTest {
         val store = MemStore()
         val cfg = configWith("p" to 5)
         val d1 = GlucoseDeduplicator(cfg, store)
-        d1.process("p", 0L)
-        d1.process("p", min5)
+        d1.process("p", 0L, bg)
+        d1.process("p", min5, bg + 1)
         val intervalBefore = d1.currentIntervalMs("p")
 
         val d2 = GlucoseDeduplicator(cfg, store)
         assertThat(d2.currentIntervalMs("p")).isEqualTo(intervalBefore)
-        // 30s after the last accepted (which was at min5) → rejected as duplicate.
-        assertThat(d2.process("p", min5 + 30_000L)).isFalse()
+        // Repost 30s after the last accepted (which was at min5) → rejected as duplicate.
+        assertThat(d2.process("p", min5 + 30_000L, bg + 1)).isNull()
+    }
+
+    @Test
+    fun `the time of the last reading survives recreate`() {
+        val store = MemStore()
+        val cfg = configWith("p" to 5)
+        val d1 = GlucoseDeduplicator(cfg, store)
+        d1.process("p", 0L, bg)
+        d1.process("p", min5 + min1 + 30_000L, bg) // the unchanged reading of 5 minutes
+
+        val d2 = GlucoseDeduplicator(cfg, store)
+        assertThat(d2.process("p", 2 * min5 + min1, bg)).isEqualTo(2 * min5)
+    }
+
+    @Test
+    fun `state saved by 4_0_1 still loads`() {
+        // 4.0.1 saved neither the value nor the reading time.
+        val store = MemStore().apply { data = """[{"p":"p","t":0,"i":$min15,"pi":0,"c":0}]""" }
+        val d = GlucoseDeduplicator(configWith("p" to 5), store)
+        assertThat(d.currentIntervalMs("p")).isEqualTo(min15)
+        assertThat(d.process("p", min5, bg)).isEqualTo(min5)
     }
 
     // ----- adaptation to wrong seed -----
@@ -228,10 +328,10 @@ class GlucoseDeduplicatorTest {
         // Seeded 1min, real 5min.
         val d = GlucoseDeduplicator(configWith("p" to 1), MemStore())
         var t = 0L
-        d.process("p", t)
+        d.process("p", t, bg)
         repeat(3) {
             t += min5
-            d.process("p", t)
+            d.process("p", t, bg)
         }
         assertThat(d.currentIntervalMs("p")).isEqualTo(min5)
     }
@@ -242,10 +342,10 @@ class GlucoseDeduplicatorTest {
         // Wrong-high seed is a conservative over-estimate; snap-up does not apply and the seed
         // stays. (Packages with wrong-high seeds must be corrected in the JSON.)
         val d = GlucoseDeduplicator(configWith("p" to 15), MemStore())
-        d.process("p", 0L)
-        assertThat(d.process("p", 30_000L)).isFalse()
-        assertThat(d.process("p", min1)).isFalse()
-        assertThat(d.process("p", min3)).isFalse()
+        d.process("p", 0L, bg)
+        assertThat(d.process("p", 30_000L, bg)).isNull()
+        assertThat(d.process("p", min1, bg)).isNull()
+        assertThat(d.process("p", min3, bg)).isNull()
     }
 
     @Test
