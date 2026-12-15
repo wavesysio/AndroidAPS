@@ -17,10 +17,13 @@ import kotlin.math.max
  *    a fifth of the interval after the last stored reading is notification noise (e.g. Dexcom
  *    posting the old value and the new 5-min reading within seconds during a transition), not
  *    evidence of a shorter sensor cadence.
- *  - An unchanged value is a new reading only once the next reading is due, plus a fifth of the
- *    interval for the app to show a new value. It is stored at the time it was due: the latest
- *    reading due, counted in whole intervals from the last stored reading, so stable stretches
- *    keep the phase of the sensor and a gap without notifications is not filled.
+ *  - An unchanged value from an app that reposts is a new reading only once the next reading is
+ *    due, plus a fifth of the interval for the app to show a new value. It is stored at the time
+ *    it was due: the latest reading due, counted in whole intervals from the last stored reading,
+ *    so stable stretches keep the phase of the sensor and a gap is not filled. After a restart it
+ *    is not known whether the app reposts, and it is taken to repost.
+ *  - An app that posted nothing for an interval less a fifth posts once per reading: whatever it
+ *    posts is a new reading, stored at once. So is the first value after such a silence.
  *
  * Adaptation:
  *  - **Snap up** (longer interval) — requires [SNAP_UP_CONSECUTIVE] consecutive gaps that snap to the
@@ -52,7 +55,9 @@ class GlucoseDeduplicator(
         var pendingLongerIntervalMs: Long,
         var consecutiveLongGapCount: Int,
         var lastValueMgdl: Int? = null,
-        var lastReadingTimestamp: Long = lastAcceptedTimestamp
+        var lastReadingTimestamp: Long = lastAcceptedTimestamp,
+        // In memory only: the app posts every 30 s, a write each time is not worth it. Unknown after a restart.
+        var lastPostTimestamp: Long? = null
     )
 
     private val states: MutableMap<String, State> = loadStates()
@@ -66,14 +71,25 @@ class GlucoseDeduplicator(
         val state = states[packageName]
         if (state == null) {
             val seed = packageConfig.intervalForPackage(packageName, defaultIntervalMs)
-            states[packageName] = State(now, seed, 0L, 0, valueMgdl)
+            states[packageName] = State(now, seed, 0L, 0, valueMgdl, lastPostTimestamp = now)
             persist()
             return now
         }
 
         val margin = state.intervalMs / 5
-        // The app reposts the value it shows. The same value is a new reading only once the next one is due.
-        if (valueMgdl == state.lastValueMgdl && now < state.lastReadingTimestamp + state.intervalMs + margin) return null
+        // An app that posted nothing for nearly an interval does not repost: whatever it posts now is a new reading.
+        // After a restart that is not known, and the phase of the last reading is kept.
+        val reposting = state.lastPostTimestamp?.let { now - it < state.intervalMs - margin } ?: true
+        state.lastPostTimestamp = now
+        // A state saved by 4.0.1 has no value: take the first value after the update as the one of its last
+        // reading. Only a loaded state lacks a value, and its first post always counts as reposting.
+        if (state.lastValueMgdl == null) {
+            state.lastValueMgdl = valueMgdl
+            return null
+        }
+        val repost = reposting && valueMgdl == state.lastValueMgdl
+        // The same value reposted is a new reading only once the next one is due.
+        if (repost && now < state.lastReadingTimestamp + state.intervalMs + margin) return null
 
         val gap = now - state.lastAcceptedTimestamp
         // A new and the old value posted within seconds of each other at a reading.
@@ -81,7 +97,7 @@ class GlucoseDeduplicator(
         // A new value is read when it shows up, an unchanged one when its reading was due: the latest
         // reading due, so a gap without notifications is not filled with the same value.
         val readingTimestamp =
-            if (valueMgdl == state.lastValueMgdl) {
+            if (repost) {
                 val readingsDue = max(1L, (now - margin - state.lastReadingTimestamp) / state.intervalMs)
                 state.lastReadingTimestamp + readingsDue * state.intervalMs
             } else now
