@@ -24,6 +24,21 @@ class GlucoseDeduplicatorTest {
     private fun GlucoseDeduplicator.reposts(from: Long, to: Long, value: Int): List<Long> =
         (from..to step 30_000L).mapNotNull { process("p", it, value) }
 
+    /** A deduplicator recreated after one stored the reading at 0 and the unchanged reading of 5 minutes. */
+    private fun restartedAfterUnchangedReading(): GlucoseDeduplicator {
+        val store = MemStore()
+        val cfg = configWith("p" to 5)
+        GlucoseDeduplicator(cfg, store).apply {
+            process("p", 0L, bg)
+            reposts(30_000L, min5 + min1, bg)
+        }
+        return GlucoseDeduplicator(cfg, store)
+    }
+
+    /** A deduplicator that loads the state 4.0.1 saved for a reading stored at 0. */
+    private fun savedBy401(intervalMs: Long = min5) =
+        GlucoseDeduplicator(configWith("p" to 5), MemStore().apply { data = """[{"p":"p","t":0,"i":$intervalMs,"pi":0,"c":0}]""" })
+
     private fun configWith(vararg packages: Pair<String, Int?>): PackageConfig {
         val entries = packages.joinToString(",") { (pkg, interval) ->
             val intervalField = interval?.let { ", \"intervalMinutes\": $it" } ?: ""
@@ -128,10 +143,12 @@ class GlucoseDeduplicatorTest {
 
     @Test
     fun `an unchanged value is stored at the time its reading was due`() {
-        // The unchanged reading of 5 minutes is taken with the repost at 6:00.
+        // The unchanged reading of 5 minutes is taken with the repost at 6:00, not before: until then
+        // the app may still show the new value of that reading.
         val d = GlucoseDeduplicator(configWith("p" to 5), MemStore())
         d.process("p", 0L, bg)
-        assertThat(d.reposts(30_000L, min5 + min1 + 30_000L, bg)).containsExactly(min5)
+        assertThat(d.reposts(30_000L, min5 + 30_000L, bg)).isEmpty()
+        assertThat(d.process("p", min5 + min1, bg)).isEqualTo(min5)
     }
 
     @Test
@@ -164,11 +181,76 @@ class GlucoseDeduplicatorTest {
     }
 
     @Test
-    fun `after a gap an unchanged value is stored once, when it shows up`() {
-        // No notification for 32 minutes (phone out of range), then the app shows the same value again.
+    fun `a change that shows up late replaces the reading stored at its due time`() {
+        // The app showed the value of the 5-minute reading only at 6:01, after the old value was stored for 5:00.
         val d = GlucoseDeduplicator(configWith("p" to 5), MemStore())
         d.process("p", 0L, bg)
-        assertThat(d.process("p", 32 * min1, bg)).isEqualTo(32 * min1)
+        assertThat(d.reposts(30_000L, min5 + min1, bg)).containsExactly(min5)
+        assertThat(d.process("p", min5 + min1 + 1_000L, bg + 3)).isEqualTo(min5)
+        assertThat(d.process("p", min5 + min1 + 2_000L, bg)).isNull()
+        assertThat(d.reposts(min5 + min1 + 30_000L, 2 * min5 + 30_000L, bg + 3)).isEmpty()
+    }
+
+    @Test
+    fun `a change 30 s after the unchanged reading was stored is not dropped`() {
+        val d = GlucoseDeduplicator(configWith("p" to 5), MemStore())
+        d.process("p", 0L, bg)
+        d.reposts(30_000L, min5 + min1, bg)
+        assertThat(d.process("p", min5 + min1 + 30_000L, bg + 3)).isEqualTo(min5)
+        // The old value back 40 s later is noise, as after any stored reading.
+        assertThat(d.process("p", min5 + min1 + 70_000L, bg)).isNull()
+    }
+
+    @Test
+    fun `a replaced reading survives recreate`() {
+        val store = MemStore()
+        val cfg = configWith("p" to 5)
+        GlucoseDeduplicator(cfg, store).apply {
+            process("p", 0L, bg)
+            reposts(30_000L, min5 + min1, bg)
+            process("p", min5 + min1 + 1_000L, bg + 3)
+        }
+        val d = GlucoseDeduplicator(cfg, store)
+        assertThat(d.reposts(min5 + min1 + 30_000L, 2 * min5 + 30_000L, bg + 3)).isEmpty()
+    }
+
+    @Test
+    fun `an unchanged value soon after a stored one is not stored again`() {
+        // No post from 0:30 to 10:59.999: the reading of 5 minutes is the latest due. The reading of
+        // 10 minutes becomes due 1 ms later, within a fifth of the interval after the post that stored it.
+        val d = GlucoseDeduplicator(configWith("p" to 5), MemStore())
+        d.process("p", 0L, bg)
+        d.process("p", 30_000L, bg)
+        assertThat(d.process("p", 11 * min1 - 1L, bg)).isEqualTo(min5)
+        assertThat(d.process("p", 11 * min1 + 500L, bg)).isNull()
+    }
+
+    @Test
+    fun `a change soon after a new reading is not stored`() {
+        val d = GlucoseDeduplicator(configWith("p" to 5), MemStore())
+        d.process("p", 0L, bg)
+        d.reposts(30_000L, min5 - 30_000L, bg)
+        assertThat(d.process("p", min5, bg + 3)).isEqualTo(min5)
+        assertThat(d.process("p", min5 + 1_000L, bg + 6)).isNull()
+    }
+
+    @Test
+    fun `a pause in the reposts does not make the old value a new reading`() {
+        // No notification from 0:30 to 4:30 (Android rebound the listener); the reading of 5 minutes is new.
+        val d = GlucoseDeduplicator(configWith("p" to 5), MemStore())
+        d.process("p", 0L, bg)
+        d.process("p", 30_000L, bg)
+        assertThat(d.process("p", 4 * min1 + 30_000L, bg)).isNull()
+        assertThat(d.process("p", min5, bg + 3)).isEqualTo(min5)
+    }
+
+    @Test
+    fun `after a gap an unchanged value is stored once, at the latest reading due`() {
+        // No notification with a value for 30 minutes (signal loss), then the app shows the same value again.
+        val d = GlucoseDeduplicator(configWith("p" to 5), MemStore())
+        d.process("p", 0L, bg)
+        d.reposts(30_000L, 2 * min1, bg)
+        assertThat(d.process("p", 32 * min1, bg)).isEqualTo(30 * min1)
         assertThat(d.process("p", 32 * min1 + 30_000L, bg)).isNull()
         assertThat(d.process("p", 33 * min1, bg)).isNull()
     }
@@ -313,36 +395,74 @@ class GlucoseDeduplicatorTest {
 
     @Test
     fun `the time of the last reading survives recreate`() {
-        val store = MemStore()
-        val cfg = configWith("p" to 5)
-        val d1 = GlucoseDeduplicator(cfg, store)
-        d1.process("p", 0L, bg)
-        d1.reposts(30_000L, min5 + min1, bg) // stores the unchanged reading of 5 minutes
-
-        val d2 = GlucoseDeduplicator(cfg, store)
-        assertThat(d2.reposts(min5 + min1 + 30_000L, 2 * min5 + min1, bg)).containsExactly(2 * min5)
+        val d = restartedAfterUnchangedReading()
+        assertThat(d.reposts(min5 + min1 + 30_000L, 2 * min5 + min1, bg)).containsExactly(2 * min5)
     }
 
     @Test
     fun `after a restart an unchanged value keeps the phase of the last reading`() {
         // AAPS was not running for 26 minutes; the app kept reposting and its readings kept their phase.
+        val d = restartedAfterUnchangedReading()
+        assertThat(d.process("p", 32 * min1 + 10_000L, bg)).isEqualTo(30 * min1)
+    }
+
+    @Test
+    fun `after a restart an app that posts once per reading has its unchanged reading stored`() {
         val store = MemStore()
         val cfg = configWith("p" to 5)
         val d1 = GlucoseDeduplicator(cfg, store)
-        d1.process("p", 0L, bg)
-        d1.reposts(30_000L, min5 + min1, bg) // stores the unchanged reading of 5 minutes
+        d1.process("p", 5_000L, bg)
+        d1.process("p", min5 + 5_000L, bg)
 
         val d2 = GlucoseDeduplicator(cfg, store)
-        assertThat(d2.process("p", 32 * min1 + 10_000L, bg)).isEqualTo(30 * min1)
+        assertThat(d2.process("p", 2 * min5 + 5_000L, bg)).isEqualTo(2 * min5 + 5_000L)
     }
 
     @Test
     fun `state saved by 4_0_1 still loads and its last reading is not stored again`() {
         // 4.0.1 saved neither the value nor the reading time. The app keeps reposting the value stored at 0.
-        val store = MemStore().apply { data = """[{"p":"p","t":0,"i":$min15,"pi":0,"c":0}]""" }
-        val d = GlucoseDeduplicator(configWith("p" to 5), store)
+        val d = savedBy401(min15)
         assertThat(d.currentIntervalMs("p")).isEqualTo(min15)
         assertThat(d.reposts(2 * min1, min15 + 3 * min1, bg)).containsExactly(min15)
+    }
+
+    @Test
+    fun `a state saved by 4_0_1 asks for the value of its last reading`() {
+        val d = savedBy401()
+        assertThat(d.readingsWithoutValue()).containsExactly("p", 0L)
+        d.seedLastValue("p", bg)
+        assertThat(d.readingsWithoutValue()).isEmpty()
+    }
+
+    @Test
+    fun `with the value of its last reading a state saved by 4_0_1 stores a new value at once`() {
+        // 4.0.1 stored the value of 0 and dropped the new one of 2:00; AAPS was updated before 3:00.
+        val d = savedBy401()
+        d.seedLastValue("p", bg)
+        assertThat(d.process("p", 3 * min1, bg + 3)).isEqualTo(3 * min1)
+    }
+
+    @Test
+    fun `with the value of its last reading a state saved by 4_0_1 stores a new value after a silence at once`() {
+        val d = savedBy401()
+        d.seedLastValue("p", bg)
+        assertThat(d.process("p", 32 * min1, bg + 3)).isEqualTo(32 * min1)
+    }
+
+    @Test
+    fun `with the value of its last reading a state saved by 4_0_1 keeps the phase of that reading`() {
+        // The apps 4.0.1 read repost, so the first unchanged value after the update is the reading due at 5:00.
+        val d = savedBy401()
+        d.seedLastValue("p", bg)
+        assertThat(d.process("p", min5 + min1, bg)).isEqualTo(min5)
+    }
+
+    @Test
+    fun `the value of the last reading does not replace the one taken from a post`() {
+        val d = savedBy401()
+        d.process("p", 30_000L, bg + 3)
+        d.seedLastValue("p", bg)
+        assertThat(d.process("p", min1, bg + 3)).isNull()
     }
 
     // ----- adaptation to wrong seed -----

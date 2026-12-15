@@ -21,6 +21,8 @@ import org.junit.runner.RunWith
 import org.mockito.kotlin.any
 import org.mockito.kotlin.anyOrNull
 import org.mockito.kotlin.argumentCaptor
+import org.mockito.kotlin.doAnswer
+import org.mockito.kotlin.eq
 import org.mockito.kotlin.mock
 import org.mockito.kotlin.never
 import org.mockito.kotlin.timeout
@@ -28,6 +30,8 @@ import org.mockito.kotlin.verify
 import org.mockito.kotlin.whenever
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.TimeUnit
 
 /**
  * Robolectric test for [NotificationCollectorService]. The service is instantiated directly (its
@@ -212,6 +216,30 @@ class NotificationCollectorServiceTest {
         service.onNotificationPosted(sbn("com.foo"))
 
         verifyNoInsert()
+    }
+
+    @Test
+    fun `a state saved by 4_0_1 takes the value of its last reading from the database`() {
+        val stored = 1_000_000L
+        whenever(deduplicator.readingsWithoutValue()).thenReturn(mapOf("com.foo" to stored))
+        whenever(packageConfig.sensorForPackage("com.foo")).thenReturn(SourceSensor.DEXCOM_G7)
+        runBlocking {
+            whenever(persistenceLayer.getBgReadingsDataFromTimeToTime(eq(stored), eq(stored), any())).thenReturn(
+                listOf(
+                    // another source stored a reading at the same time
+                    GV(timestamp = stored, value = 150.0, raw = null, noise = null, trendArrow = TrendArrow.NONE, sourceSensor = SourceSensor.DEXCOM_UNKNOWN),
+                    GV(timestamp = stored, value = 100.0, raw = null, noise = null, trendArrow = TrendArrow.NONE, sourceSensor = SourceSensor.DEXCOM_G7)
+                )
+            )
+        }
+
+        // Not verify with a timeout: it holds the lock of the synchronized method while it waits.
+        val seeded = ArrayBlockingQueue<Pair<String, Int>>(1)
+        doAnswer { seeded.add(it.getArgument<String>(0) to it.getArgument<Int>(1)) }.whenever(deduplicator).seedLastValue(any(), any())
+
+        service.seedFromStoredReadings()
+
+        assertThat(seeded.poll(2, TimeUnit.SECONDS)).isEqualTo("com.foo" to 100)
     }
 
     @Test

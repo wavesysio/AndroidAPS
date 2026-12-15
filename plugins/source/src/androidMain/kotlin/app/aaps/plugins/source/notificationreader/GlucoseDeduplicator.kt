@@ -17,13 +17,17 @@ import kotlin.math.max
  *    a fifth of the interval after the last stored reading is notification noise (e.g. Dexcom
  *    posting the old value and the new 5-min reading within seconds during a transition), not
  *    evidence of a shorter sensor cadence.
+ *  - An app that posts twice within an interval less a fifth reposts the value it shows. This is
+ *    saved, and a pause in the posts does not change it. An app that never did posts once per
+ *    reading: whatever it posts is a new reading, stored at once.
  *  - An unchanged value from an app that reposts is a new reading only once the next reading is
  *    due, plus a fifth of the interval for the app to show a new value. It is stored at the time
  *    it was due: the latest reading due, counted in whole intervals from the last stored reading,
- *    so stable stretches keep the phase of the sensor and a gap is not filled. After a restart it
- *    is not known whether the app reposts, and it is taken to repost.
- *  - An app that posted nothing for an interval less a fifth posts once per reading: whatever it
- *    posts is a new reading, stored at once. So is the first value after such a silence.
+ *    so stable stretches keep the phase of the sensor and a gap is not filled.
+ *  - A changed value within a fifth of the interval after such an unchanged reading is that
+ *    reading, shown late: it is stored at the same time, so it replaces the stored one.
+ *  - A state saved by 4.0.1 has no value: the caller gives it the value of the last stored
+ *    reading, see `readingsWithoutValue`. Until then the first value posted is taken as that value.
  *
  * Adaptation:
  *  - **Snap up** (longer interval) — requires [SNAP_UP_CONSECUTIVE] consecutive gaps that snap to the
@@ -50,12 +54,16 @@ class GlucoseDeduplicator(
     }
 
     private data class State(
-        var lastAcceptedTimestamp: Long,
+        var lastAcceptedPostTimestamp: Long,
         var intervalMs: Long,
         var pendingLongerIntervalMs: Long,
         var consecutiveLongGapCount: Int,
         var lastValueMgdl: Int? = null,
-        var lastReadingTimestamp: Long = lastAcceptedTimestamp,
+        var lastReadingTimestamp: Long = lastAcceptedPostTimestamp,
+        // Once the app posted twice within an interval less a fifth, it reposts the value it shows.
+        var reposts: Boolean = false,
+        // In memory only: the last reading was an unchanged value, stored at the time it was due.
+        var lastReadingWasDue: Boolean = false,
         // In memory only: the app posts every 30 s, a write each time is not worth it. Unknown after a restart.
         var lastPostTimestamp: Long? = null
     )
@@ -77,27 +85,38 @@ class GlucoseDeduplicator(
         }
 
         val margin = state.intervalMs / 5
-        // An app that posted nothing for nearly an interval does not repost: whatever it posts now is a new reading.
-        // After a restart that is not known, and the phase of the last reading is kept.
-        val reposting = state.lastPostTimestamp?.let { now - it < state.intervalMs - margin } ?: true
+        // A pause in the posts does not change this: Android can stop calling the listener for some minutes.
+        // Saved with the next reading.
+        val previousPost = state.lastPostTimestamp
         state.lastPostTimestamp = now
-        // A state saved by 4.0.1 has no value: take the first value after the update as the one of its last
-        // reading. Only a loaded state lacks a value, and its first post always counts as reposting.
+        if (previousPost != null && now - previousPost < state.intervalMs - margin) state.reposts = true
+        // A state saved by 4.0.1 that did not get the value of its last reading: take the first value posted.
         if (state.lastValueMgdl == null) {
             state.lastValueMgdl = valueMgdl
             return null
         }
-        val repost = reposting && valueMgdl == state.lastValueMgdl
+        val repeatsLastReading = state.reposts && valueMgdl == state.lastValueMgdl
         // The same value reposted is a new reading only once the next one is due.
-        if (repost && now < state.lastReadingTimestamp + state.intervalMs + margin) return null
+        if (repeatsLastReading && now < state.lastReadingTimestamp + state.intervalMs + margin) return null
 
-        val gap = now - state.lastAcceptedTimestamp
-        // A new and the old value posted within seconds of each other at a reading.
-        if (gap < margin) return null
+        val gap = now - state.lastAcceptedPostTimestamp
+        if (gap < margin) {
+            // The app showed the new value of the reading late, after its old value was stored for it: store the
+            // new value at the same time, so it replaces the old one in the database.
+            if (state.lastReadingWasDue && valueMgdl != state.lastValueMgdl) {
+                state.lastReadingWasDue = false
+                state.lastAcceptedPostTimestamp = now
+                state.lastValueMgdl = valueMgdl
+                persist()
+                return state.lastReadingTimestamp
+            }
+            // A new and the old value posted within seconds of each other at a reading.
+            return null
+        }
         // A new value is read when it shows up, an unchanged one when its reading was due: the latest
         // reading due, so a gap without notifications is not filled with the same value.
         val readingTimestamp =
-            if (repost) {
+            if (repeatsLastReading) {
                 val readingsDue = max(1L, (now - margin - state.lastReadingTimestamp) / state.intervalMs)
                 state.lastReadingTimestamp + readingsDue * state.intervalMs
             } else now
@@ -124,11 +143,30 @@ class GlucoseDeduplicator(
             }
         }
 
-        state.lastAcceptedTimestamp = now
+        state.lastAcceptedPostTimestamp = now
         state.lastValueMgdl = valueMgdl
         state.lastReadingTimestamp = readingTimestamp
+        state.lastReadingWasDue = repeatsLastReading
         persist()
         return readingTimestamp
+    }
+
+    /**
+     * The packages whose state 4.0.1 saved without the value of the last reading, each with the time of that
+     * reading. 4.0.1 stored the reading at the time it saved, so the value is in the database at that time.
+     */
+    @Synchronized
+    fun readingsWithoutValue(): Map<String, Long> =
+        states.filterValues { it.lastValueMgdl == null }.mapValues { it.value.lastReadingTimestamp }
+
+    /**
+     * Gives a state from `readingsWithoutValue` the value of its last reading, unless a post gave it one.
+     * Saved with the next reading; until then the caller gives it again after a restart.
+     */
+    @Synchronized
+    fun seedLastValue(packageName: String, valueMgdl: Int) {
+        val state = states.getValue(packageName)
+        if (state.lastValueMgdl == null) state.lastValueMgdl = valueMgdl
     }
 
     /** Currently-effective interval for a package (for diagnostics/tests). */
@@ -142,11 +180,12 @@ class GlucoseDeduplicator(
             root.put(
                 JSONObject()
                     .put("p", pkg)
-                    .put("t", s.lastAcceptedTimestamp)
+                    .put("t", s.lastAcceptedPostTimestamp)
                     .put("i", s.intervalMs)
                     .put("pi", s.pendingLongerIntervalMs)
                     .put("c", s.consecutiveLongGapCount)
                     .put("r", s.lastReadingTimestamp)
+                    .put("m", s.reposts)
                     .apply { s.lastValueMgdl?.let { put("v", it) } }
             )
         }
@@ -163,12 +202,14 @@ class GlucoseDeduplicator(
                 val o = arr.getJSONObject(i)
                 val lastAccepted = o.getLong("t")
                 map[o.getString("p")] = State(
-                    lastAcceptedTimestamp = lastAccepted,
+                    lastAcceptedPostTimestamp = lastAccepted,
                     intervalMs = o.getLong("i"),
                     pendingLongerIntervalMs = o.optLong("pi", 0L),
                     consecutiveLongGapCount = o.optInt("c", 0),
                     lastValueMgdl = if (o.has("v")) o.getInt("v") else null,
-                    lastReadingTimestamp = o.optLong("r", lastAccepted)
+                    lastReadingTimestamp = o.optLong("r", lastAccepted),
+                    // 4.0.1 did not save it; the apps it read repost.
+                    reposts = o.optBoolean("m", true)
                 )
             }
             map

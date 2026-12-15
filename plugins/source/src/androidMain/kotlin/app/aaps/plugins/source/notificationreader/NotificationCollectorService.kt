@@ -6,6 +6,7 @@ import android.service.notification.StatusBarNotification
 import android.view.View
 import android.view.ViewGroup
 import android.widget.TextView
+import androidx.annotation.VisibleForTesting
 import app.aaps.core.data.model.GV
 import app.aaps.core.data.model.GlucoseUnit
 import app.aaps.core.data.model.TrendArrow
@@ -25,6 +26,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 class NotificationCollectorService : NotificationListenerService() {
 
@@ -55,7 +57,30 @@ class NotificationCollectorService : NotificationListenerService() {
                 }
             }
         )
+        seedFromStoredReadings()
         aapsLogger.debug(LTag.BGSOURCE, "NotificationCollectorService created")
+    }
+
+    /**
+     * A state saved by 4.0.1 lacks the value of its last reading, so a new value cannot be told from a repost.
+     * Take that value from the reading stored at that time by the sensor of the package.
+     */
+    @VisibleForTesting
+    internal fun seedFromStoredReadings() {
+        val deduplicator = deduplicator ?: return
+        val packageConfig = notificationReaderPlugin.packageConfig
+        for ((packageName, timestamp) in deduplicator.readingsWithoutValue()) scope.launch {
+            try {
+                val sensor = packageConfig.sensorForPackage(packageName)
+                persistenceLayer.getBgReadingsDataFromTimeToTime(timestamp, timestamp, true)
+                    .firstOrNull { it.sourceSensor == sensor }
+                    ?.let { deduplicator.seedLastValue(packageName, it.value.roundToInt()) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                aapsLogger.error(LTag.BGSOURCE, "Value of the last reading of $packageName could not be read", e)
+            }
+        }
     }
 
     override fun onDestroy() {
