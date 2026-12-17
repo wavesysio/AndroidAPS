@@ -1,5 +1,6 @@
 package app.aaps.plugins.source.notificationreader
 
+import app.aaps.plugins.source.notificationreader.GlucoseDeduplicator.Companion.SENSOR_WARM_UP_MS
 import app.aaps.plugins.source.notificationreader.GlucoseDeduplicator.Companion.SNAP_UP_CONSECUTIVE
 import app.aaps.plugins.source.notificationreader.GlucoseDeduplicator.Companion.snapGapToKnownIntervalMs
 import org.json.JSONArray
@@ -16,7 +17,8 @@ import kotlin.math.max
  *  - A changed value is a new reading, stored at once, at the time it shows up. A change within
  *    a fifth of the interval after the last stored reading is notification noise (e.g. Dexcom
  *    posting the old value and the new 5-min reading within seconds during a transition), not
- *    evidence of a shorter sensor cadence.
+ *    evidence of a shorter sensor cadence, unless the next reading is due by the phase of the
+ *    last stored reading.
  *  - An app that posts twice within an interval less a fifth reposts the value it shows. This is
  *    saved, and a pause in the posts does not change it. An app that never did posts once per
  *    reading: whatever it posts is a new reading, stored at once.
@@ -26,6 +28,12 @@ import kotlin.math.max
  *    so stable stretches keep the phase of the sensor and a gap is not filled.
  *  - A changed value within a fifth of the interval after such an unchanged reading is that
  *    reading, shown late: it is stored at the same time, so it replaces the stored one.
+ *  - After more than a fifth of the interval without a post with a value (e.g. a signal loss),
+ *    an app that reposts first shows the latest reading it has, which can be older than the
+ *    post. A changed value then is stored at the latest reading time by the phase of the last
+ *    stored reading.
+ *  - A pause of [SENSOR_WARM_UP_MS] or more can be a sensor change, and a new sensor has its own
+ *    phase. After it the first value, changed or not, is stored at the time it shows up.
  *  - A state saved by 4.0.1 has no value: the caller gives it the value of the last stored
  *    reading, see `readingsWithoutValue`. Until then the first value posted is taken as that value.
  *
@@ -90,6 +98,10 @@ class GlucoseDeduplicator(
         val previousPost = state.lastPostTimestamp
         state.lastPostTimestamp = now
         if (previousPost != null && now - previousPost < state.intervalMs - margin) state.reposts = true
+        // More than a fifth of the interval without a post with a value, e.g. a signal loss: the app shows no value.
+        val afterPause = previousPost != null && now - previousPost > margin
+        // After a pause this long the app can have a new sensor, with its own phase.
+        val phaseKept = previousPost == null || now - previousPost < SENSOR_WARM_UP_MS
         // A state saved by 4.0.1 that did not get the value of its last reading: take the first value posted.
         if (state.lastValueMgdl == null) {
             state.lastValueMgdl = valueMgdl
@@ -99,27 +111,40 @@ class GlucoseDeduplicator(
         // The same value reposted is a new reading only once the next one is due.
         if (repeatsLastReading && now < state.lastReadingTimestamp + state.intervalMs + margin) return null
 
+        val changed = valueMgdl != state.lastValueMgdl
         val gap = now - state.lastAcceptedPostTimestamp
         if (gap < margin) {
             // The app showed the new value of the reading late, after its old value was stored for it: store the
             // new value at the same time, so it replaces the old one in the database.
-            if (state.lastReadingWasDue && valueMgdl != state.lastValueMgdl) {
+            if (state.lastReadingWasDue && changed) {
                 state.lastReadingWasDue = false
                 state.lastAcceptedPostTimestamp = now
                 state.lastValueMgdl = valueMgdl
                 persist()
                 return state.lastReadingTimestamp
             }
-            // A new and the old value posted within seconds of each other at a reading.
-            return null
+            // A new and the old value posted within seconds of each other at a reading. Unless the next reading is
+            // due by the phase of the last one: after a pause it can come soon after the reading shown late.
+            if (!changed || now < state.lastReadingTimestamp + state.intervalMs - PHASE_TOLERANCE_MS) return null
         }
         // A new value is read when it shows up, an unchanged one when its reading was due: the latest
         // reading due, so a gap without notifications is not filled with the same value.
-        val readingTimestamp =
-            if (repeatsLastReading) {
+        val readingTimestamp = when {
+            // After a pause this long the phase of the last stored reading does not tell the time of this one.
+            !phaseKept                  -> now
+            repeatsLastReading          -> {
                 val readingsDue = max(1L, (now - margin - state.lastReadingTimestamp) / state.intervalMs)
                 state.lastReadingTimestamp + readingsDue * state.intervalMs
-            } else now
+            }
+            // After a pause an app that reposts first shows the latest reading it has, which can be older than the
+            // post: it is read at the latest reading time by the phase of the last stored reading, but not after
+            // the post, as a reading can show up just before its time.
+            state.reposts && afterPause -> {
+                val readings = (now + PHASE_TOLERANCE_MS - state.lastReadingTimestamp) / state.intervalMs
+                if (readings >= 1) minOf(state.lastReadingTimestamp + readings * state.intervalMs, now) else now
+            }
+            else                        -> now
+        }
 
         val snapped = snapGapToKnownIntervalMs(gap)
         when {
@@ -222,6 +247,12 @@ class GlucoseDeduplicator(
 
         const val DEFAULT_INTERVAL_MS = 5 * 60_000L
         const val SNAP_UP_CONSECUTIVE = 3
+
+        /** An app shows a reading this close to its time by the phase; Dexcom G7 within a second or two. */
+        const val PHASE_TOLERANCE_MS = 5_000L
+
+        /** A pause this long can be a sensor change: Dexcom G7 warms up for 30 minutes, other sensors for longer. */
+        const val SENSOR_WARM_UP_MS = 30 * 60_000L
 
         /**
          * Snap a measured gap to the nearest known sensor interval using fixed thresholds.

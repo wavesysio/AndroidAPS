@@ -181,6 +181,15 @@ class GlucoseDeduplicatorTest {
     }
 
     @Test
+    fun `an app that posts once per reading has a late new value stored when it shows up`() {
+        // No reposts: the third notification comes 20 s after its reading.
+        val d = GlucoseDeduplicator(configWith("p" to 5), MemStore())
+        d.process("p", 5_000L, bg)
+        d.process("p", min5 + 5_000L, bg + 1)
+        assertThat(d.process("p", 2 * min5 + 25_000L, bg + 2)).isEqualTo(2 * min5 + 25_000L)
+    }
+
+    @Test
     fun `a change that shows up late replaces the reading stored at its due time`() {
         // The app showed the value of the 5-minute reading only at 6:01, after the old value was stored for 5:00.
         val d = GlucoseDeduplicator(configWith("p" to 5), MemStore())
@@ -246,13 +255,86 @@ class GlucoseDeduplicatorTest {
 
     @Test
     fun `after a gap an unchanged value is stored once, at the latest reading due`() {
-        // No notification with a value for 30 minutes (signal loss), then the app shows the same value again.
+        // No notification with a value for 20 minutes (signal loss), then the app shows the same value again.
         val d = GlucoseDeduplicator(configWith("p" to 5), MemStore())
         d.process("p", 0L, bg)
         d.reposts(30_000L, 2 * min1, bg)
-        assertThat(d.process("p", 32 * min1, bg)).isEqualTo(30 * min1)
+        assertThat(d.process("p", 22 * min1, bg)).isEqualTo(20 * min1)
+        assertThat(d.process("p", 22 * min1 + 30_000L, bg)).isNull()
+        assertThat(d.process("p", 23 * min1, bg)).isNull()
+    }
+
+    @Test
+    fun `after a pause of 30 minutes an unchanged value is stored once, when it shows up`() {
+        // It can be a new sensor after its warm-up, with its own phase.
+        val d = GlucoseDeduplicator(configWith("p" to 5), MemStore())
+        d.process("p", 0L, bg)
+        d.reposts(30_000L, 2 * min1, bg)
+        assertThat(d.process("p", 32 * min1, bg)).isEqualTo(32 * min1)
         assertThat(d.process("p", 32 * min1 + 30_000L, bg)).isNull()
         assertThat(d.process("p", 33 * min1, bg)).isNull()
+    }
+
+    // ----- after a pause in the posts -----
+
+    /** The readings of 0 and 5:00 are stored, then the app shows no value from 5:30 on (signal loss). */
+    private fun signalLostAfterTheReadingOf5Minutes(): GlucoseDeduplicator {
+        val d = GlucoseDeduplicator(configWith("p" to 5), MemStore())
+        d.process("p", 0L, bg)
+        d.reposts(30_000L, 4 * min1 + 30_000L, bg)
+        d.process("p", min5, bg + 3)
+        d.process("p", min5 + 30_000L, bg + 3)
+        return d
+    }
+
+    @Test
+    fun `after a pause the first new value is stored at the time of its reading`() {
+        // At 14:01 the app gets the signal back and first shows the reading of 10:00, which it got late.
+        val d = signalLostAfterTheReadingOf5Minutes()
+        assertThat(d.process("p", 14 * min1 + 1_000L, bg + 6)).isEqualTo(2 * min5)
+    }
+
+    @Test
+    fun `the reading after the one shown late is not taken for noise`() {
+        // The reading of 15:00 shows up at 14:59 by the phone's clock, 58 s after the one of 10:00 was stored.
+        val d = signalLostAfterTheReadingOf5Minutes()
+        d.process("p", 14 * min1 + 1_000L, bg + 6)
+        assertThat(d.process("p", 3 * min5 - 1_000L, bg + 9)).isEqualTo(3 * min5 - 1_000L)
+    }
+
+    @Test
+    fun `after a pause a reading shown just before its time is stored when it shows up`() {
+        // The app gets the signal back with the reading of 15:00, at 14:59 by the phone's clock.
+        val d = signalLostAfterTheReadingOf5Minutes()
+        assertThat(d.process("p", 3 * min5 - 1_000L, bg + 6)).isEqualTo(3 * min5 - 1_000L)
+    }
+
+    @Test
+    fun `after a pause a new value before the next reading time is stored when it shows up`() {
+        // Not at the time of the last reading: that would replace it in the database.
+        val d = signalLostAfterTheReadingOf5Minutes()
+        assertThat(d.process("p", 7 * min1, bg + 6)).isEqualTo(7 * min1)
+    }
+
+    @Test
+    fun `after a pause of 20 minutes the first new value is stored at the time of its reading`() {
+        val d = signalLostAfterTheReadingOf5Minutes()
+        assertThat(d.process("p", 25 * min1 + 41_000L, bg + 6)).isEqualTo(5 * min5)
+    }
+
+    @Test
+    fun `after a pause of 30 minutes the first new value is stored when it shows up`() {
+        // It can be a new sensor after its warm-up, with its own phase: the old phase does not tell its time.
+        val d = signalLostAfterTheReadingOf5Minutes()
+        assertThat(d.process("p", 35 * min1 + 30_000L, bg + 6)).isEqualTo(35 * min1 + 30_000L)
+    }
+
+    @Test
+    fun `after a pause of two minutes the first new value is stored at the time of its reading`() {
+        // No value from 8:30; at 10:41 the app shows the reading of 10:00.
+        val d = signalLostAfterTheReadingOf5Minutes()
+        d.reposts(min5 + min1, 8 * min1 + 30_000L, bg + 3)
+        assertThat(d.process("p", 10 * min1 + 41_000L, bg + 6)).isEqualTo(2 * min5)
     }
 
     // ----- Dexcom transition glitch regression (the field bug) -----
